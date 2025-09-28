@@ -18,6 +18,7 @@ import {
   LegacyTextChunk,
   LegacyPageData 
 } from '@/types';
+import { extractTextWithGemini, analyzeDocumentStructure } from '@/lib/geminiService';
 
 // Set up PDF.js worker
 pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
@@ -55,16 +56,260 @@ const EnhancedPDFProcessor = ({
     onError?.('Failed to load PDF document. Please ensure the file is a valid PDF.');
   }, [onError]);
 
+  // Gemini-powered text extraction
+  const performGeminiExtraction = async (canvas: HTMLCanvasElement, pageNumber: number): Promise<{
+    legacyChunks: LegacyTextChunk[];
+    irPage: IRPage;
+  }> => {
+    try {
+      const imageData = canvas.toDataURL('image/png');
+      
+      console.log(`Using Gemini AI for page ${pageNumber} text extraction`);
+      
+      // Extract text using Gemini
+      const geminiResult = await extractTextWithGemini(imageData);
+      
+      // Analyze document structure
+      const structureResult = await analyzeDocumentStructure(imageData);
+      
+      console.log(`Gemini extracted ${geminiResult.text.length} characters with ${geminiResult.confidence * 100}% confidence`);
+      
+      const legacyChunks: LegacyTextChunk[] = [];
+      const words: Word[] = [];
+      const lines: Line[] = [];
+      const blocks: Block[] = [];
+      
+      // Create structured data from Gemini results
+      let yOffset = 0;
+      const lineHeight = 0.03; // Normalized line height
+      
+      // Process structured elements
+      structureResult.elements.forEach((element, elementIndex) => {
+        if (element.content.trim()) {
+          // Create words from element content
+          const elementWords = element.content.split(/\s+/).filter(w => w.trim());
+          const wordsPerLine = Math.max(1, Math.floor(elementWords.length / Math.max(1, Math.ceil(element.content.length / 80))));
+          
+          let wordIndex = 0;
+          while (wordIndex < elementWords.length) {
+            const lineWords: Word[] = [];
+            const endIndex = Math.min(wordIndex + wordsPerLine, elementWords.length);
+            
+            for (let i = wordIndex; i < endIndex; i++) {
+              const word = elementWords[i];
+              const wordWidth = word.length * 0.01; // Estimated width
+              const xPosition = (i - wordIndex) * wordWidth;
+              
+              const wordObj: Word = {
+                text: word,
+                bbox: {
+                  x: xPosition,
+                  y: yOffset,
+                  width: wordWidth,
+                  height: lineHeight,
+                },
+                confidence: element.confidence,
+                fontFamily: 'Arial',
+                fontSize: element.type === 'title' ? 16 : element.type === 'header' ? 14 : 12,
+              };
+              
+              words.push(wordObj);
+              lineWords.push(wordObj);
+              
+              // Create legacy chunk for each word
+              const legacyChunk: LegacyTextChunk = {
+                id: nanoid(),
+                text: word,
+                pageNumber: pageNumber,
+                geometry: {
+                  x: xPosition * canvas.width,
+                  y: yOffset * canvas.height,
+                  w: wordWidth * canvas.width,
+                  h: lineHeight * canvas.height,
+                },
+              };
+              legacyChunks.push(legacyChunk);
+            }
+            
+            // Create line from words
+            if (lineWords.length > 0) {
+              const lineBBox = calculateBoundingBox(lineWords.map(w => w.bbox));
+              const line: Line = {
+                id: `line-${lines.length}`,
+                words: lineWords,
+                bbox: lineBBox,
+                readingOrder: lines.length,
+                alignment: 'left',
+              };
+              lines.push(line);
+            }
+            
+            wordIndex = endIndex;
+            yOffset += lineHeight;
+          }
+          
+          // Create block from lines
+          const elementLines = lines.slice(-Math.ceil(elementWords.length / wordsPerLine));
+          if (elementLines.length > 0) {
+            const blockBBox = calculateBoundingBox(elementLines.map(l => l.bbox));
+            const block: Block = {
+              id: `block-${blocks.length}`,
+              type: mapElementTypeToBlockType(element.type),
+              bbox: blockBBox,
+              lines: elementLines,
+              confidence: element.confidence,
+              semanticRole: element.type,
+              readingOrder: blocks.length,
+            };
+            blocks.push(block);
+          }
+        }
+      });
+      
+      // Create intermediate representation
+      const irPage: IRPage = {
+        pageNumber: pageNumber,
+        width: canvas.width,
+        height: canvas.height,
+        words: words,
+        lines: lines,
+        blocks: blocks,
+        coverage: {
+          pdfNativeWords: 0,
+          ocrWords: words.length,
+          reconciledWords: words.length,
+          coveragePercent: geminiResult.confidence * 100,
+          missedWords: [],
+        },
+      };
+      
+      return { legacyChunks, irPage };
+      
+    } catch (error) {
+      console.error('Gemini extraction error:', error);
+      // Fallback to regular OCR
+      console.log('Falling back to Tesseract OCR due to Gemini error');
+      const worker = await createWorker('eng');
+      
+      try {
+        const imageData = canvas.toDataURL('image/png');
+        const { data } = await worker.recognize(imageData) as any;
+        
+        const legacyChunks: LegacyTextChunk[] = [];
+        const words: Word[] = [];
+        
+        if (data.words && Array.isArray(data.words)) {
+          data.words.forEach((ocrWord: any, wordIndex) => {
+            if (ocrWord.text.trim() && ocrWord.bbox) {
+              const normalizedBBox: BoundingBox = {
+                x: ocrWord.bbox.x0 / canvas.width,
+                y: ocrWord.bbox.y0 / canvas.height,
+                width: (ocrWord.bbox.x1 - ocrWord.bbox.x0) / canvas.width,
+                height: (ocrWord.bbox.y1 - ocrWord.bbox.y0) / canvas.height,
+              };
+
+              const word: Word = {
+                text: ocrWord.text,
+                bbox: normalizedBBox,
+                confidence: ocrWord.confidence / 100,
+                fontFamily: 'Arial',
+                fontSize: 12,
+              };
+
+              words.push(word);
+
+              const legacyChunk: LegacyTextChunk = {
+                id: nanoid(),
+                text: ocrWord.text,
+                pageNumber: pageNumber,
+                geometry: {
+                  x: ocrWord.bbox.x0,
+                  y: ocrWord.bbox.y0,
+                  w: ocrWord.bbox.x1 - ocrWord.bbox.x0,
+                  h: ocrWord.bbox.y1 - ocrWord.bbox.y0,
+                },
+              };
+
+              legacyChunks.push(legacyChunk);
+            }
+          });
+        }
+        
+        const groupedLines = groupWordsIntoLines(words);
+        const lines: Line[] = groupedLines.map((lineWords, lineIndex) => ({
+          id: `line-${lineIndex}`,
+          words: lineWords,
+          bbox: calculateBoundingBox(lineWords.map(w => w.bbox)),
+          readingOrder: lineIndex,
+          alignment: 'left',
+        }));
+        
+        const blocks: Block[] = [{
+          id: 'block-0',
+          type: 'paragraph',
+          bbox: calculateBoundingBox(words.map(w => w.bbox)),
+          lines: lines,
+          confidence: 0.8,
+          readingOrder: 0,
+        }];
+        
+        const irPage: IRPage = {
+          pageNumber: pageNumber,
+          width: canvas.width,
+          height: canvas.height,
+          words: words,
+          lines: lines,
+          blocks: blocks,
+          coverage: {
+            pdfNativeWords: 0,
+            ocrWords: words.length,
+            reconciledWords: words.length,
+            coveragePercent: 80,
+          },
+        };
+        
+        return { legacyChunks, irPage };
+        
+      } finally {
+        await worker.terminate();
+      }
+    }
+  };
+
+  // Helper function to map element types to block types
+  const mapElementTypeToBlockType = (elementType: string): Block['type'] => {
+    switch (elementType.toLowerCase()) {
+      case 'title':
+      case 'header':
+        return 'heading';
+      case 'table':
+        return 'table';
+      case 'list':
+        return 'list';
+      case 'footer':
+        return 'footer';
+      case 'image':
+        return 'image';
+      default:
+        return 'paragraph';
+    }
+  };
+
   // Enhanced OCR processing with intermediate representation
   const performEnhancedOCR = async (canvas: HTMLCanvasElement, pageNumber: number): Promise<{
     legacyChunks: LegacyTextChunk[];
     irPage: IRPage;
   }> => {
+    // Use Gemini AI for advanced processing if enabled
+    if (enableAdvancedProcessing) {
+      return await performGeminiExtraction(canvas, pageNumber);
+    }
+    
     const worker = await createWorker('eng');
     
     try {
       const imageData = canvas.toDataURL('image/png');
-      const { data } = await worker.recognize(imageData);
+      const { data } = await worker.recognize(imageData) as any;
       
       const legacyChunks: LegacyTextChunk[] = [];
       const words: Word[] = [];
@@ -72,8 +317,8 @@ const EnhancedPDFProcessor = ({
       const blocks: Block[] = [];
       
       // Process OCR results into structured format
-      if (data.words) {
-        data.words.forEach((ocrWord, wordIndex) => {
+      if (data.words && Array.isArray(data.words)) {
+        data.words.forEach((ocrWord: any, wordIndex) => {
           if (ocrWord.text.trim() && ocrWord.bbox) {
             // Normalize coordinates to [0,1] range
             const normalizedBBox: BoundingBox = {
