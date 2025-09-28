@@ -36,7 +36,7 @@ import {
   Settings,
   Sparkles
 } from "lucide-react";
-import { ExtractionResult, Block, Line, Word, BoundingBox } from "@/types";
+import { ExtractionResult, Block, Line as TextLine, Word, BoundingBox } from "@/types";
 
 interface PerfectExtractionDashboardProps {
   extractionResult: ExtractionResult;
@@ -163,7 +163,7 @@ export default function PerfectExtractionDashboard({
 
     // Lines
     if (page.lines && page.lines.length > 0) {
-      const avgConfidence = page.lines.reduce((sum: number, l: Line) => sum + (l.words.reduce((wordSum: number, w: Word) => wordSum + w.confidence, 0) / l.words.length || 0), 0) / page.lines.length;
+      const avgConfidence = page.lines.reduce((sum: number, l: TextLine) => sum + (l.words.reduce((wordSum: number, w: Word) => wordSum + w.confidence, 0) / l.words.length || 0), 0) / page.lines.length;
       elements.push({
         type: "Lines",
         count: page.lines.length,
@@ -185,7 +185,7 @@ export default function PerfectExtractionDashboard({
 
     // Semantic regions
     if (page.semanticRegions && page.semanticRegions.length > 0) {
-      const avgConfidence = page.semanticRegions.reduce((sum: number, s: { id: string; type: string; bbox: BoundingBox; confidence: number; blockIds: string[]; }) => sum + (s.confidence || 0), 0) / page.semanticRegions.length;
+      const avgConfidence = page.semanticRegions.reduce((sum: number, s) => sum + (s.confidence || 0), 0) / page.semanticRegions.length;
       elements.push({
         type: "Semantic Regions",
         count: page.semanticRegions.length,
